@@ -1,0 +1,170 @@
+"""Generate large, deliberately messy sales data for the PySpark ETL project.
+
+Usage:
+    python scripts/generate_data.py                       # 100k customers, 2k products, 5M orders
+    python scripts/generate_data.py --orders 20000000     # 20M orders
+    python scripts/generate_data.py --orders 100000 --customers 5000   # quick test
+
+Output: customers.csv, products.csv, orders.csv in --out (default data/raw).
+Orders are written in chunks, so memory stays low even for very large sizes.
+"""
+import argparse
+import os
+import time
+
+import numpy as np
+import pandas as pd
+
+FIRST = ["Ravi", "Anjali", "John", "Priya", "Emma", "Arjun", "Sophie", "Mohammed",
+         "Sneha", "Liam", "Kavya", "Carlos", "Meena", "David", "Divya", "Olivia",
+         "Vikram", "Hannah", "Suresh", "Nina", "Kiran", "Lakshmi", "Omar", "Chen"]
+LAST = ["Kumar", "Sharma", "Smith", "Reddy", "Brown", "Rao", "Martin", "Ali", "Iyer",
+        "Wilson", "Nair", "Diaz", "Patel", "Lee", "Menon", "Taylor", "Singh", "Muller",
+        "Babu", "Rossi", "Naidu", "Gupta", "Khan", "Wang"]
+CITY_COUNTRY = [
+    ("Hyderabad", "India"), ("Mumbai", "India"), ("Tirupati", "India"), ("Bengaluru", "India"),
+    ("Chennai", "India"), ("Delhi", "India"), ("Pune", "India"), ("Kochi", "India"),
+    ("New York", "USA"), ("Chicago", "USA"), ("London", "UK"), ("Paris", "France"),
+    ("Berlin", "Germany"), ("Madrid", "Spain"), ("Rome", "Italy"), ("Dubai", "UAE"),
+    ("Toronto", "Canada"), ("Sydney", "Australia"),
+]
+# category -> (product names, price low, price high)
+CATALOG = {
+    "electronics": (["Laptop", "Smartphone", "Headphones", "Monitor", "Keyboard", "Mouse",
+                     "Tablet", "Webcam", "Speaker", "Router"], 500, 80000),
+    "furniture": (["Office Chair", "Desk", "Bookshelf", "Desk Lamp", "Filing Cabinet",
+                   "Sofa", "Table"], 800, 25000),
+    "stationery": (["Notebook", "Pen Pack", "Marker Set", "Stapler", "File Folder",
+                    "Sticky Notes"], 20, 600),
+    "accessories": (["Backpack", "Water Bottle", "Phone Case", "Wallet", "Watch Strap",
+                     "Sunglasses"], 150, 5000),
+}
+STATUSES = np.array(["completed", "shipped", "cancelled", "returned"])
+STATUS_P = [0.70, 0.15, 0.10, 0.05]
+
+
+def write_customers(n, rng, path):
+    ids = np.char.add("C", np.char.zfill(np.arange(1, n + 1).astype(str), 6))
+    first = rng.choice(FIRST, n)
+    last = rng.choice(LAST, n)
+    cc = rng.integers(0, len(CITY_COUNTRY), n)
+    city = np.array([CITY_COUNTRY[i][0] for i in cc])
+    country = np.array([CITY_COUNTRY[i][1] for i in cc], dtype=object)
+    name = np.char.add(np.char.add(first, " "), last).astype(object)
+    email = np.char.add(np.char.add(np.char.lower(first), "."),
+                        np.char.add(np.char.lower(last),
+                                    np.char.add(np.arange(1, n + 1).astype(str), "@mail.com"))).astype(object)
+    start = np.datetime64("2023-01-01")
+    signup = start + rng.integers(0, 1000, n).astype("timedelta64[D]")
+
+    # dirty data
+    r = rng.random(n)
+    country[r < 0.03] = np.char.upper(country[r < 0.03].astype(str))
+    country[(r >= 0.03) & (r < 0.06)] = np.char.lower(country[(r >= 0.03) & (r < 0.06)].astype(str))
+    email[rng.random(n) < 0.01] = ""
+    ws = rng.random(n) < 0.01
+    name[ws] = np.char.add(np.char.add("  ", name[ws].astype(str)), " ")
+
+    pd.DataFrame({"customer_id": ids, "customer_name": name, "email": email, "city": city,
+                  "country": country, "signup_date": signup.astype(str)}).to_csv(path, index=False)
+
+
+def write_products(n, rng, path):
+    cats = list(CATALOG)
+    rows = []
+    for i in range(1, n + 1):
+        cat = cats[rng.integers(0, len(cats))]
+        names, lo, hi = CATALOG[cat]
+        base = names[rng.integers(0, len(names))]
+        price = round(float(np.exp(rng.uniform(np.log(lo), np.log(hi)))), 2)
+        rows.append((f"P{i:05d}", f"{base} {i}", cat, f"{price:.2f}"))
+    df = pd.DataFrame(rows, columns=["product_id", "product_name", "category", "unit_price"])
+    # dirty: category case variants, a few missing prices
+    r = rng.random(n)
+    df.loc[r < 0.03, "category"] = df.loc[r < 0.03, "category"].str.upper()
+    df.loc[rng.random(n) < 0.005, "unit_price"] = ""
+    df.to_csv(path, index=False)
+
+
+def write_orders(n, n_cust, n_prod, chunk, rng, path):
+    start = np.datetime64("2024-01-01")
+    span = (np.datetime64("2026-06-30") - start).astype(int)
+    written = 0
+    next_id = 1
+    first = True
+    while written < n:
+        m = min(chunk, n - written)
+        oid = np.char.add("O", np.char.zfill(np.arange(next_id, next_id + m).astype(str), 9)).astype(object)
+        dates = start + rng.integers(0, span, m).astype("timedelta64[D]")
+        cust = np.char.add("C", np.char.zfill(rng.integers(1, n_cust + 1, m).astype(str), 6)).astype(object)
+        prod = np.char.add("P", np.char.zfill(rng.integers(1, n_prod + 1, m).astype(str), 5)).astype(object)
+        qty = rng.choice([1, 2, 3, 4, 5, 6, 10], m, p=[0.35, 0.25, 0.15, 0.1, 0.07, 0.05, 0.03]).astype(object)
+        status = rng.choice(STATUSES, m, p=STATUS_P).astype(object)
+        date_s = dates.astype(str).astype(object)
+
+        # dirty values (rates are per row)
+        def pick(p):
+            return rng.random(m) < p
+
+        qty[pick(0.003)] = -1                       # negative quantity
+        qty[pick(0.003)] = ""                       # missing quantity
+        date_s[pick(0.002)] = "2026-13-45"          # invalid date
+        date_s[pick(0.001)] = "not_a_date"
+        oid[pick(0.001)] = ""                       # missing order_id
+        cust[pick(0.002)] = "C999999"               # orphan customer
+        prod[pick(0.002)] = "P99999"                # orphan product
+        ws = pick(0.003)
+        cust[ws] = np.char.add(np.char.add(" ", cust[ws].astype(str)), " ")
+        up = pick(0.05)
+        status[up] = np.char.upper(status[up].astype(str))
+
+        df = pd.DataFrame({"order_id": oid, "order_date": date_s, "customer_id": cust,
+                           "product_id": prod, "quantity": qty, "status": status})
+
+        # duplicates: 1% exact copies, 1% same order_id with a later date
+        k = max(1, int(m * 0.01))
+        exact = df.sample(k, random_state=int(rng.integers(0, 1_000_000)))
+        later = df.sample(k, random_state=int(rng.integers(0, 1_000_000))).copy()
+        later_dates = pd.to_datetime(later["order_date"], errors="coerce") + pd.Timedelta(days=30)
+        later["order_date"] = later_dates.dt.strftime("%Y-%m-%d").fillna(later["order_date"])
+        df = pd.concat([df, exact, later], ignore_index=True).sample(frac=1, random_state=1)
+
+        df.to_csv(path, mode="w" if first else "a", header=first, index=False)
+        first = False
+        written += m
+        next_id += m
+        print(f"  orders written: {written:,} / {n:,}", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--customers", type=int, default=100_000)
+    ap.add_argument("--products", type=int, default=2_000)
+    ap.add_argument("--orders", type=int, default=5_000_000)
+    ap.add_argument("--chunk", type=int, default=500_000)
+    ap.add_argument("--out", default="data/raw")
+    ap.add_argument("--seed", type=int, default=42)
+    a = ap.parse_args()
+
+    os.makedirs(a.out, exist_ok=True)
+    rng = np.random.default_rng(a.seed)
+    t = time.time()
+    print("customers..."); write_customers(a.customers, rng, f"{a.out}/customers.csv")
+    print("products...");  write_products(a.products, rng, f"{a.out}/products.csv")
+    print("orders...");    write_orders(a.orders, a.customers, a.products, a.chunk, rng, f"{a.out}/orders.csv")
+    print(f"done in {time.time() - t:.1f}s -> {a.out}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+#Customer 
+#Products
+#Orders
+#Sales details  - cust id, name, product id, quantity, revenue
+#Product performance
+#customer Sales
+#Create utility file and use create spark session in it
+#(Monthly revenue)
